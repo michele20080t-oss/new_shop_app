@@ -1,4 +1,4 @@
- export const runtime = "nodejs";
+import { Redis } from "@upstash/redis";
 
 export const config = {
   api: { bodyParser: false },
@@ -8,13 +8,19 @@ export const config = {
 const TARGET_BASE = (process.env.TARGET_DOMAIN || "").replace(/\/$/, "");
 const API_KEY = process.env.API_KEY || "";
 
-// اختیاری: محدودسازی مسیرها (مثلاً "/v1,/public")
-const ALLOW_PREFIX = (process.env.ALLOW_PATH_PREFIX || "")
+// --- Redis (Upstash)
+const redis = Redis.fromEnv();
+
+// --- CONFIG
+const RATE_LIMIT = 120; // per minute
+const CACHE_TTL = 30; // seconds
+
+const WHITELIST = (process.env.DOMAIN_WHITELIST || "")
   .split(",")
   .map(s => s.trim())
   .filter(Boolean);
 
-// هدرهایی که نباید فوروارد بشن
+// --- security headers strip
 const STRIP_HEADERS = new Set([
   "host",
   "connection",
@@ -26,125 +32,143 @@ const STRIP_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
   "forwarded",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "x-forwarded-port",
 ]);
 
-// --- Rate limit ساده (per instance)
-const RATE = new Map();
-const WINDOW = 60 * 1000; // 1 دقیقه
-const MAX = 60;
-
 function getIP(req) {
-  const xf = (req.headers["x-forwarded-for"] || "")
-    .split(",")[0]
-    .trim();
-  return xf || req.socket?.remoteAddress || "unknown";
+  return (
+    (req.headers["x-forwarded-for"] || "")
+      .split(",")[0]
+      .trim() ||
+    req.socket?.remoteAddress ||
+    "unknown"
+  );
 }
 
-function isAllowedIP(ip) {
-  const now = Date.now();
-  const rec = RATE.get(ip) || { count: 0, time: now };
+// --- fingerprint (light anti-bot)
+function getFingerprint(req) {
+  return [
+    req.headers["user-agent"] || "",
+    req.headers["accept-language"] || "",
+    getIP(req),
+  ].join("|");
+}
 
-  if (now - rec.time > WINDOW) {
-    rec.count = 0;
-    rec.time = now;
+// --- Redis rate limit
+async function rateLimit(ip) {
+  const key = `rate:${ip}`;
+  const count = await redis.incr(key);
+
+  if (count === 1) {
+    await redis.expire(key, 60);
   }
 
-  rec.count++;
-  RATE.set(ip, rec);
-
-  return rec.count <= MAX;
+  return count <= RATE_LIMIT;
 }
 
-function isAllowedPath(path) {
-  if (ALLOW_PREFIX.length === 0) return true;
-  return ALLOW_PREFIX.some(p => path.startsWith(p));
+// --- caching
+async function getCache(key) {
+  return await redis.get(key);
+}
+
+async function setCache(key, value) {
+  await redis.set(key, value, { ex: CACHE_TTL });
+}
+
+// --- whitelist
+function isAllowedDomain(url) {
+  if (!WHITELIST.length) return true;
+  return WHITELIST.some(d => url.startsWith(d));
+}
+
+// --- headers cleaner
+function cleanHeaders(req) {
+  const headers = {};
+
+  for (const [k, v] of Object.entries(req.headers)) {
+    const key = k.toLowerCase();
+    if (STRIP_HEADERS.has(key)) continue;
+    if (key.startsWith("x-vercel-")) continue;
+    headers[key] = Array.isArray(v) ? v.join(",") : v;
+  }
+
+  return headers;
+}
+
+// --- fetch with retry
+async function fetchWithRetry(url, opts, retries = 2) {
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const res = await fetch(url, opts);
+      if (res.ok) return res;
+    } catch (e) {}
+
+    await new Promise(r => setTimeout(r, 200 * (i + 1)));
+  }
+
+  return fetch(url, opts);
 }
 
 export default async function handler(req, res) {
-  if (!TARGET_BASE || !/^https:\/\//i.test(TARGET_BASE)) {
-    res.statusCode = 500;
-    return res.end("Misconfigured: TARGET_DOMAIN");
+  if (!TARGET_BASE || !TARGET_BASE.startsWith("https://")) {
+    return res.status(500).end("Misconfigured TARGET");
   }
 
-  // --- Auth (جلوگیری از open proxy)
+  // --- API KEY protection
   if (API_KEY && req.headers["x-api-key"] !== API_KEY) {
-    res.statusCode = 403;
-    return res.end("Forbidden");
+    return res.status(403).end("Forbidden");
   }
 
   const ip = getIP(req);
 
-  // --- Rate limit
-  if (!isAllowedIP(ip)) {
-    res.statusCode = 429;
-    return res.end("Too Many Requests");
+  // --- rate limit (Redis)
+  if (!(await rateLimit(ip))) {
+    return res.status(429).end("Rate limit exceeded");
   }
 
-  // --- Path allow-list
-  if (!isAllowedPath(req.url || "/")) {
-    res.statusCode = 403;
-    return res.end("Path not allowed");
+  const url = TARGET_BASE + req.url;
+
+  // --- whitelist
+  if (!isAllowedDomain(url)) {
+    return res.status(403).end("Domain blocked");
   }
+
+  // --- cache key
+  const cacheKey = `cache:${url}`;
+
+  // --- cache hit
+  const cached = await getCache(cacheKey);
+  if (cached) {
+    res.setHeader("x-cache", "HIT");
+    return res.end(cached);
+  }
+
+  const fingerprint = getFingerprint(req);
 
   try {
-    const targetUrl = TARGET_BASE + req.url;
-
-    // --- header handling (همان منطق قبلی)
-    const headers = {};
-    let clientIp = null;
-
-    for (const key of Object.keys(req.headers)) {
-      const k = key.toLowerCase();
-      const v = req.headers[key];
-
-      if (STRIP_HEADERS.has(k)) continue;
-      if (k.startsWith("x-vercel-")) continue;
-
-      if (k === "x-real-ip") {
-        clientIp = v;
-        continue;
-      }
-
-      if (k === "x-forwarded-for") {
-        if (!clientIp) clientIp = v;
-        continue;
-      }
-
-      headers[k] = Array.isArray(v) ? v.join(", ") : v;
-    }
-
-    if (clientIp) {
-      headers["x-forwarded-for"] = String(clientIp)
-        .split(",")[0]
-        .trim();
-    }
-
     const method = req.method || "GET";
     const hasBody = method !== "GET" && method !== "HEAD";
 
-    const upstream = await fetch(targetUrl, {
+    const upstream = await fetchWithRetry(url, {
       method,
-      headers,
+      headers: {
+        ...cleanHeaders(req),
+        "x-fp": fingerprint,
+      },
       body: hasBody ? req : undefined,
       redirect: "manual",
     });
 
-    // --- status
     res.statusCode = upstream.status;
 
-    // --- headers
+    const chunks = [];
+
     upstream.headers.forEach((v, k) => {
       if (k.toLowerCase() === "transfer-encoding") return;
       try { res.setHeader(k, v); } catch {}
     });
 
-    res.setHeader("x-proxy", "vercel-optimized");
-    res.setHeader("x-proxy-ip", ip);
+    res.setHeader("x-proxy", "vercel-pro");
 
-    // --- stream (معادل pipeline)
     if (!upstream.body) {
       return res.end();
     }
@@ -154,17 +178,18 @@ export default async function handler(req, res) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+
+      chunks.push(value);
       res.write(value);
     }
+
+    const buffer = Buffer.concat(chunks);
+    await setCache(cacheKey, buffer);
 
     res.end();
 
   } catch (err) {
-    console.error("relay error:", err?.message);
-
-    if (!res.headersSent) {
-      res.statusCode = 502;
-      res.end("Bad Gateway");
-    }
+    console.error("proxy error:", err?.message);
+    res.status(502).end("Bad Gateway");
   }
 }
