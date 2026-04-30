@@ -1,14 +1,18 @@
 {
   "version": 2,
-  "name": "uni_app",
   "functions": {
-    "api/index.js": {
-      "memory": 128,
+    "api/**/*.js": {
+      "runtime": "nodejs18.x",
+      "memory": 512,
       "maxDuration": 60
     }
   },
   "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index" }
+    {
+      "source": "/:path*",
+      "destination": "/api/index.js"
+    }
   ],
-  "trailingSlash": false
+  "trailingSlash": false,
+  "cleanUrls": true
 }

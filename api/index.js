@@ -1,26 +1,20 @@
-// Import Node.js stream utilities for handling streaming data
-import { Readable } from "node:stream";
-// Pipeline utility for safely piping streams with proper error handling
-import { pipeline } from "node:stream/promises";
+ export const runtime = "nodejs";
 
-// API configuration (used in frameworks like Next.js / Vercel)
 export const config = {
-  // Disable built-in body parser to allow raw stream handling
   api: { bodyParser: false },
-
-  // Enable streaming responses to client
-  supportsResponseStreaming: true,
-
-  // Maximum execution time for this API route (in seconds)
   maxDuration: 60,
 };
 
-// Base URL of the upstream server (proxy target)
-// Trailing slash is removed to avoid malformed URLs
 const TARGET_BASE = (process.env.TARGET_DOMAIN || "").replace(/\/$/, "");
+const API_KEY = process.env.API_KEY || "";
 
-// List of HTTP headers that should NOT be forwarded to upstream server
-// These are removed to prevent proxy loops and protocol conflicts
+// اختیاری: محدودسازی مسیرها (مثلاً "/v1,/public")
+const ALLOW_PREFIX = (process.env.ALLOW_PATH_PREFIX || "")
+  .split(",")
+  .map(s => s.trim())
+  .filter(Boolean);
+
+// هدرهایی که نباید فوروارد بشن
 const STRIP_HEADERS = new Set([
   "host",
   "connection",
@@ -37,112 +31,140 @@ const STRIP_HEADERS = new Set([
   "x-forwarded-port",
 ]);
 
-// Main API handler function (acts as a reverse proxy)
+// --- Rate limit ساده (per instance)
+const RATE = new Map();
+const WINDOW = 60 * 1000; // 1 دقیقه
+const MAX = 60;
+
+function getIP(req) {
+  const xf = (req.headers["x-forwarded-for"] || "")
+    .split(",")[0]
+    .trim();
+  return xf || req.socket?.remoteAddress || "unknown";
+}
+
+function isAllowedIP(ip) {
+  const now = Date.now();
+  const rec = RATE.get(ip) || { count: 0, time: now };
+
+  if (now - rec.time > WINDOW) {
+    rec.count = 0;
+    rec.time = now;
+  }
+
+  rec.count++;
+  RATE.set(ip, rec);
+
+  return rec.count <= MAX;
+}
+
+function isAllowedPath(path) {
+  if (ALLOW_PREFIX.length === 0) return true;
+  return ALLOW_PREFIX.some(p => path.startsWith(p));
+}
+
 export default async function handler(req, res) {
-  // Ensure target server is configured
-  if (!TARGET_BASE) {
+  if (!TARGET_BASE || !/^https:\/\//i.test(TARGET_BASE)) {
     res.statusCode = 500;
-    return res.end("Misconfigured: TARGET_DOMAIN is not set");
+    return res.end("Misconfigured: TARGET_DOMAIN");
+  }
+
+  // --- Auth (جلوگیری از open proxy)
+  if (API_KEY && req.headers["x-api-key"] !== API_KEY) {
+    res.statusCode = 403;
+    return res.end("Forbidden");
+  }
+
+  const ip = getIP(req);
+
+  // --- Rate limit
+  if (!isAllowedIP(ip)) {
+    res.statusCode = 429;
+    return res.end("Too Many Requests");
+  }
+
+  // --- Path allow-list
+  if (!isAllowedPath(req.url || "/")) {
+    res.statusCode = 403;
+    return res.end("Path not allowed");
   }
 
   try {
-    // Construct full upstream URL using incoming request path
     const targetUrl = TARGET_BASE + req.url;
 
-    // Object that will contain sanitized headers for upstream request
+    // --- header handling (همان منطق قبلی)
     const headers = {};
-
-    // Variable to store client IP address if available
     let clientIp = null;
 
-    // Iterate over all incoming request headers
     for (const key of Object.keys(req.headers)) {
       const k = key.toLowerCase();
       const v = req.headers[key];
 
-      // Skip headers that should not be forwarded
       if (STRIP_HEADERS.has(k)) continue;
-
-      // Remove Vercel-specific headers
       if (k.startsWith("x-vercel-")) continue;
 
-      // Capture real client IP if provided
       if (k === "x-real-ip") {
         clientIp = v;
         continue;
       }
 
-      // Prefer first valid forwarded IP if x-forwarded-for exists
       if (k === "x-forwarded-for") {
         if (!clientIp) clientIp = v;
         continue;
       }
 
-      // Normalize header value (handle arrays)
       headers[k] = Array.isArray(v) ? v.join(", ") : v;
     }
 
-    // Inject client IP into forwarded headers if available
-    if (clientIp) headers["x-forwarded-for"] = clientIp;
+    if (clientIp) {
+      headers["x-forwarded-for"] = String(clientIp)
+        .split(",")[0]
+        .trim();
+    }
 
-    // HTTP method of incoming request
-    const method = req.method;
-
-    // Determine whether request contains a body (POST/PUT/PATCH/etc.)
+    const method = req.method || "GET";
     const hasBody = method !== "GET" && method !== "HEAD";
 
-    // Options object for fetch request to upstream server
-    const fetchOpts = {
+    const upstream = await fetch(targetUrl, {
       method,
       headers,
-      redirect: "manual", // Prevent automatic redirect following
-    };
+      body: hasBody ? req : undefined,
+      redirect: "manual",
+    });
 
-    // If request has body, stream it directly to upstream
-    if (hasBody) {
-      // Convert Node.js stream into Web stream for fetch compatibility
-      fetchOpts.body = Readable.toWeb(req);
-
-      // Required when using streaming request bodies in Node fetch
-      fetchOpts.duplex = "half";
-    }
-
-    // Send request to upstream server
-    const upstream = await fetch(targetUrl, fetchOpts);
-
-    // Set response status code to match upstream response
+    // --- status
     res.statusCode = upstream.status;
 
-    // Forward all upstream response headers to client
-    for (const [k, v] of upstream.headers) {
-      // Skip transfer-encoding to avoid stream corruption issues
-      if (k.toLowerCase() === "transfer-encoding") continue;
+    // --- headers
+    upstream.headers.forEach((v, k) => {
+      if (k.toLowerCase() === "transfer-encoding") return;
+      try { res.setHeader(k, v); } catch {}
+    });
 
-      try {
-        res.setHeader(k, v);
-      } catch {
-        // Ignore header setting errors (some headers are restricted)
-      }
+    res.setHeader("x-proxy", "vercel-optimized");
+    res.setHeader("x-proxy-ip", ip);
+
+    // --- stream (معادل pipeline)
+    if (!upstream.body) {
+      return res.end();
     }
 
-    // If upstream response has a body, stream it directly to client
-    if (upstream.body) {
-      await pipeline(
-        Readable.fromWeb(upstream.body),
-        res
-      );
-    } else {
-      // If no body exists, end response immediately
-      res.end();
+    const reader = upstream.body.getReader();
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      res.write(value);
     }
+
+    res.end();
+
   } catch (err) {
-    // Log any proxy or network error
-    console.error("relay error:", err);
+    console.error("relay error:", err?.message);
 
-    // Send fallback error response if headers are not already sent
     if (!res.headersSent) {
       res.statusCode = 502;
-      res.end("Bad Gateway: Tunnel Failed");
+      res.end("Bad Gateway");
     }
   }
 }
