@@ -1,9 +1,8 @@
 {
-  "name": "content-gateway",
-  "version": "1.0.0",
-  "private": true,
+  "name": "uni-shop-app",
+  "version": "1.1.0",
   "type": "module",
-  "engines": {
-    "node": "24.x"
-  }
+  "description": "Serverless XHTTP relay for Xray/V2Ray on Vercel (Node.js runtime, 128MB memory)",
+  "private": true,
+  "license": "MIT"
 }
